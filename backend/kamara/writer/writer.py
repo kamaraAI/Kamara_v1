@@ -1,19 +1,24 @@
+import json
 import logging
 import os
-from google.genai import types,Client
-from dotenv import load_dotenv
+from functools import lru_cache
 
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
 
 from .prompts import build_writer_system_prompt, build_writer_user_prompt
 from .schemas import WriterContentBundle, WriterModuleSchema, WriterRequestSchema, WriterResponseSchema
 from .source_loader import build_writer_content_bundle
 
 logger = logging.getLogger("KamaraLogger")
-#WRITER_MODEL = "gemini-3.5-flash"
-WRITER_MODEL="gemini-3.6-flash" # will switch to a lower model later if we want to save costs, but for now we want the best quality possible
+
+WRITER_MODEL = os.getenv("OPENROUTER_WRITER_MODEL", 
+                        "deepseek/deepseek-v4-flash"
+                       )
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+
 load_dotenv()
-api_key = os.getenv("GEMINI_API_KEY")
-client = Client(api_key=api_key,http_options={"api_version": "v1alpha"})
+
 
 def _extract_course_context(message: str) -> tuple[str, str]:
     import re
@@ -95,6 +100,153 @@ def _fallback_syllabus(message: str) -> WriterResponseSchema:
     )
 
 
+def _normalize_message_parts(parts: list[object]) -> list[dict[str, object]]:
+    normalized: list[dict[str, object]] = []
+
+    for part in parts:
+        if isinstance(part, dict):
+            normalized.append(part)
+            continue
+
+        if hasattr(part, "model_dump"):
+            normalized.append(part.model_dump())
+            continue
+
+        normalized.append({"type": "text", "text": str(part)})
+
+    return normalized
+
+
+def _strip_code_fences(text: str) -> str:
+    cleaned = text.strip()
+
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+
+    return cleaned.strip()
+
+
+def _parse_writer_response(content: str) -> WriterResponseSchema:
+    raw_json = _strip_code_fences(content)
+    parsed = json.loads(raw_json)
+    return WriterResponseSchema.model_validate(parsed)
+
+
+def _build_default_assessment_questions(subject: str, topic: str) -> list[str]:
+    return [
+        f"State, in your own words, the core idea of {topic} in {subject}.",
+        f"Work through one basic example involving {topic}, showing every step.",
+        f"Attempt one exam-style question on {topic} and check your reasoning against the notes.",
+    ]
+
+
+def _coerce_writer_payload(
+    parsed: dict,
+    *,
+    request: WriterRequestSchema,
+    bundle: WriterContentBundle,
+) -> dict:
+    notes_text = parsed.get("textbook_handout_notes") or parsed.get("notes")
+
+    if isinstance(notes_text, list):
+        notes_text = "\n\n".join(str(item) for item in notes_text)
+
+    if isinstance(notes_text, str) and notes_text.strip() and not parsed.get("modules") and not parsed.get("sections"):
+        fallback = _fallback_syllabus(request.prompt)
+        return {
+            "title": parsed.get("title") or fallback.title,
+            "source_type": parsed.get("source_type") or bundle.source_type.value,
+            "source_summary": parsed.get("source_summary") or bundle.source_summary,
+            "modules": parsed.get("modules")
+            or [module.model_dump() for module in fallback.modules],
+            "textbook_handout_notes": notes_text.strip(),
+            "assessment_questions": parsed.get("assessment_questions")
+            or parsed.get("questions")
+            or fallback.assessment_questions,
+        }
+
+    if "sections" not in parsed and "modules" in parsed and "textbook_handout_notes" in parsed:
+        return {
+            "title": parsed.get("title") or f"{request.course.strip().title()} Study Guide",
+            "source_type": parsed.get("source_type") or bundle.source_type.value,
+            "source_summary": parsed.get("source_summary") or bundle.source_summary,
+            "modules": parsed.get("modules"),
+            "textbook_handout_notes": parsed.get("textbook_handout_notes"),
+            "assessment_questions": parsed.get("assessment_questions") or _build_default_assessment_questions(
+                request.course.strip().title(),
+                request.prompt.strip()[:90] or request.course.strip().title(),
+            ),
+        }
+
+    sections = parsed.get("sections")
+    if isinstance(sections, list) and sections:
+        modules: list[dict[str, str]] = []
+        notes_parts: list[str] = []
+
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+
+            section_title = (
+                section.get("title")
+                or section.get("sub_topic")
+                or section.get("heading")
+                or "Section"
+            )
+            section_notes = (
+                section.get("section_notes")
+                or section.get("notes")
+                or section.get("content")
+                or section.get("body")
+                or ""
+            )
+            if isinstance(section_notes, list):
+                section_notes = "\n".join(str(item) for item in section_notes)
+
+            section_notes_text = str(section_notes).strip()
+            if not section_notes_text:
+                section_notes_text = f"## {section_title}\n\nNo section notes were returned."
+
+            modules.append(
+                {
+                    "sub_topic": str(section_title).strip(),
+                    "section_notes": section_notes_text,
+                }
+            )
+            notes_parts.append(section_notes_text)
+
+        course_title = request.course.strip().title() or "Study Guide"
+        subject = request.course.strip().title() or "General Studies"
+        topic = request.prompt.strip()[:90] or subject
+
+        return {
+            "title": parsed.get("title") or f"{course_title} Study Guide",
+            "source_type": parsed.get("source_type") or bundle.source_type.value,
+            "source_summary": parsed.get("source_summary") or bundle.source_summary,
+            "modules": modules or [{"sub_topic": course_title, "section_notes": f"## {course_title}\n\nNo sections returned."}],
+            "textbook_handout_notes": parsed.get("textbook_handout_notes") or "\n\n".join(notes_parts) or f"# {course_title}\n\n{topic}",
+            "assessment_questions": parsed.get("assessment_questions")
+            or parsed.get("questions")
+            or _build_default_assessment_questions(subject, topic),
+        }
+
+    return parsed
+
+
+@lru_cache(maxsize=1)
+def _get_agentrouter_client() -> AsyncOpenAI:
+    api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("WRITER_API_KEY")
+    if not api_key:
+        raise RuntimeError("Missing OPENROUTER_API_KEY or WRITER_API_KEY environment variable.")
+
+    return AsyncOpenAI(
+        base_url=OPENROUTER_BASE_URL,
+        api_key=api_key,
+    )
+
+
 async def run_writer_agent(request: WriterRequestSchema, user_id: str = "course-generator") -> WriterResponseSchema:
     """
     Build a structured study note package from a prompt, PDF, image, or text attachment.
@@ -111,32 +263,45 @@ async def run_writer_agent(request: WriterRequestSchema, user_id: str = "course-
             source_summary=bundle.source_summary,
         )
 
-        contents: list[object] = [user_prompt, *bundle.contents]
+        user_content = [{"type": "text", "text": user_prompt}, *_normalize_message_parts(bundle.contents)]
 
-        response = await client.aio.models.generate_content(
+        client = _get_agentrouter_client()
+        response = await client.chat.completions.create(
             model=WRITER_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                systemInstruction=build_writer_system_prompt(),
-                responseMimeType="application/json",
-                responseSchema=WriterResponseSchema,
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-                temperature=1.0, 
-            ),
+            messages=[
+                {"role": "system", "content": build_writer_system_prompt()},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=1.0,
+            response_format={"type": "json_object"},
         )
 
-        if getattr(response, "parsed", None) is not None:
-            parsed = response.parsed
-            return WriterResponseSchema.model_validate(parsed)
+        choice = response.choices[0] if response.choices else None
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
 
-        if response.text:
-            return WriterResponseSchema.model_validate_json(response.text)
+        if isinstance(content, str) and content.strip():
+            raw_json = _strip_code_fences(content)
+            parsed = json.loads(raw_json)
+            normalized = _coerce_writer_payload(parsed, request=request, bundle=bundle)
+            return WriterResponseSchema.model_validate(normalized)
+
+        if isinstance(content, list):
+            text_content = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part)
+                for part in content
+            ).strip()
+            if text_content:
+                raw_json = _strip_code_fences(text_content)
+                parsed = json.loads(raw_json)
+                normalized = _coerce_writer_payload(parsed, request=request, bundle=bundle)
+                return WriterResponseSchema.model_validate(normalized)
 
         raise RuntimeError("Writer agent returned an empty response.")
 
     except Exception as exc:
         logger.error(
-            "Core Google GenAI SDK Writer failed; rolling over to local static fallback definitions: %s",
+            "OpenRouter Writer failed; rolling over to local static fallback definitions: %s",
             str(exc),
             exc_info=True,
         )

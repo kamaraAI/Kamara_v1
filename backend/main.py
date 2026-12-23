@@ -30,6 +30,7 @@ logger = logging.getLogger("KamaraLogger")
 app = FastAPI(title="AI Agentic Microservice")
 
 # add kamara url
+
 KEEP_ALIVE_URL = os.environ.get("KEEP_ALIVE_URL", "https://kamara.onrender.com/health")
 KEEP_ALIVE_INTERVAL_SECONDS = int(os.environ.get("KEEP_ALIVE_INTERVAL_SECONDS", 600))
 ENABLE_KEEP_ALIVE = os.environ.get("ENABLE_KEEP_ALIVE", "true").lower() in ("1", "true", "yes")
@@ -100,6 +101,7 @@ async def debug_config():
     }
 
 
+
 app.include_router(router)
 app.include_router(waitlist_router)
 app.include_router(profile_router)
@@ -129,17 +131,9 @@ if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=reload_setting)
 
 
-"""
-if __name__ == "__main__":
-    import uvicorn
-    import os
 
-    # Get the port from Render's environment, or default to 8001 for local development
-    port = int(os.environ.get("PORT", 8001))
-    
-    # Turn off reload in production (Render), keep it on for local development
-    is_production = os.environ.get("RENDER") is not None
-    reload_setting = False if is_production else True
 
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=reload_setting)
-"""
+
+
+
+

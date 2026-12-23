@@ -10,7 +10,7 @@ from starlette.websockets import WebSocketState
 from .response_handler import receive_response_from_ai
 from .session_resume_store import load_session_resumption_handle
 from .task_handler import forward_frontend_mic_and_canvas_to_gemini
-from .toolset.tools import tools
+from .toolset.tools import tools as board_tools
 
 load_dotenv()
 logger = logging.getLogger("KamaraLogger")
@@ -22,6 +22,25 @@ if not api_key:
 client = Client(api_key=api_key)
 
 
+def _live_tools() -> list[types.Tool]:
+    return [
+        types.Tool(function_declarations=board_tools["function_declarations"]),
+      #  types.Tool(function_declarations=canvas_tools["function_declarations"]),
+    ]
+
+
+def _realtime_input_config() -> types.RealtimeInputConfig:
+    return types.RealtimeInputConfig(
+        automaticActivityDetection=types.AutomaticActivityDetection(
+            disabled=False,
+            startOfSpeechSensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+            endOfSpeechSensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+            prefixPaddingMs=120,
+            silenceDurationMs=700,
+        )
+    )
+
+
 async def agent(student_id: str, websocket: WebSocket, system_prompt: str, session_id: str | None = None):
     """
     Orchestrates the Gemini Live session and bridges the browser WebSocket.
@@ -29,20 +48,18 @@ async def agent(student_id: str, websocket: WebSocket, system_prompt: str, sessi
     model = "gemini-3.1-flash-live-preview"
     reconnect_attempt = 0
     resume_handle = await load_session_resumption_handle(student_id, session_id)
+    voice_only_prompt = f"{system_prompt}\n\n"
+    
+  
 
     while websocket.client_state == WebSocketState.CONNECTED:
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
+            tools=_live_tools(),
             thinking_config=types.ThinkingConfig(thinking_level="minimal"),
-            realtime_input_config={
-                "automatic_activity_detection": {
-                    "disabled": False,
-                    "start_of_speech_sensitivity": types.StartSensitivity.START_SENSITIVITY_LOW,
-                    "end_of_speech_sensitivity": types.EndSensitivity.END_SENSITIVITY_LOW,
-                    "prefix_padding_ms": 120,
-                    "silence_duration_ms": 700,
-                }
-            },
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=_realtime_input_config(),
             context_window_compression=types.ContextWindowCompressionConfig(
                 trigger_tokens=120_000,
                 sliding_window=types.SlidingWindow(target_tokens=80_000),
@@ -51,12 +68,11 @@ async def agent(student_id: str, websocket: WebSocket, system_prompt: str, sessi
                 handle=resume_handle,
             ),
             system_instruction=types.Content(
-                parts=[types.Part.from_text(text=system_prompt)]
+                parts=[types.Part.from_text(text=voice_only_prompt)]
             ),
             speech_config={
                 "voice_config": {"prebuilt_voice_config": {"voice_name": "Kore"}}
             },
-            tools=[tools],
         )
 
         try:
@@ -103,7 +119,7 @@ async def agent(student_id: str, websocket: WebSocket, system_prompt: str, sessi
                 break
 
             reconnect_attempt += 1
-            if reconnect_attempt > 6:
+            if reconnect_attempt > 10:
                 logger.error("Gemini reconnect limit reached for %s. Ending live session.", student_id)
                 break
 

@@ -1,9 +1,10 @@
+import asyncio
 import logging
 
-from fastapi import WebSocket
 from google.genai import types
 
 from connection.connect_manager import manager
+from connection.channels import CANVAS_OUTPUT_CHANNEL
 
 from .delete_and_clear import clear_board, delete_board_item
 from .draw import draw_on_board
@@ -40,7 +41,7 @@ tools = {
                     "width": {"type": "INTEGER"},
                     "height": {"type": "INTEGER"},
                 },
-                "required": ["shape_id", "shape", "x", "y"],
+                "required": ["shape_id", "shape", "x", "y", "width", "height"],
             },
             "behavior": "NON_BLOCKING",
         },
@@ -142,17 +143,14 @@ tools = {
 
 
 
-async def tools_handler(student_id: str, session, tool_call, websocket: WebSocket):
+async def tools_handler(student_id: str, session, tool_call, runtime=None):
     """
-    Process tool calls from Gemini, broadcast board commands to every active
-    socket for the student, and return receipts to Gemini once per call.
+    Process tool calls from Gemini and broadcast board commands on the canvas channel.
     """
     if not tool_call or not tool_call.function_calls:
         return
 
-    function_responses: list[types.FunctionResponse] = []
-
-    for fc in tool_call.function_calls:
+    async def _handle_one_function_call(fc) -> types.FunctionResponse | None:
         payload = None
         gemini_receipt = {"success": "true"}
 
@@ -172,27 +170,28 @@ async def tools_handler(student_id: str, session, tool_call, websocket: WebSocke
             elif fc.name == "draw_line":
                 payload = await draw_line(**fc.args)
             else:
-                gemini_receipt = {
-                    "success": "false",
-                    "error_message": f"Unknown tutor tool: {fc.name}",
-                }
+                return None
 
             if payload:
                 browser_command = {
                     "type": "tool_call",
                     "name": fc.name,
+                    "tool_call_id": getattr(fc, "id", None),
                     "action": payload.get("action"),
                     "data": payload.get("data", {}),
                     "payload": payload,
                 }
 
-                await manager.send_json_message(browser_command, student_id)
+                if runtime is not None:
+                    await runtime.enqueue_canvas_output(browser_command)
+                else:
+                    await manager.send_json_message(browser_command, student_id, channel=CANVAS_OUTPUT_CHANNEL)
                 logger.info("Broadcast tutor tool '%s' to student %s", fc.name, student_id)
 
                 gemini_receipt = {
                     "success": "true",
                     "action_executed": str(fc.name),
-                    "status_message": "Tool Call (Whiteboard updated successfully)",
+                    "status_message": "Tool Call delivered to the frontend.",
                 }
 
         except Exception as exc:
@@ -202,13 +201,20 @@ async def tools_handler(student_id: str, session, tool_call, websocket: WebSocke
                 "error_message": str(exc)[:120],
             }
 
-        function_responses.append(
-            types.FunctionResponse(
-                name=fc.name,
-                id=fc.id,
-                response=gemini_receipt,
-            )
+        return types.FunctionResponse(
+            name=fc.name,
+            id=fc.id,
+            response=gemini_receipt,
         )
+
+    function_responses = [
+        response
+        for response in await asyncio.gather(
+            *(_handle_one_function_call(fc) for fc in tool_call.function_calls),
+            return_exceptions=False,
+        )
+        if response is not None
+    ]
 
     try:
         await session.send_tool_response(function_responses=function_responses)
